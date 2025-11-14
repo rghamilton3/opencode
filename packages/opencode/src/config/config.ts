@@ -468,6 +468,21 @@ export namespace Config {
         .optional(),
       plugin: z.string().array().optional(),
       snapshot: z.boolean().optional(),
+      notifications: z
+        .object({
+          enabled: z.boolean().optional().default(true).describe("Enable or disable all notifications"),
+          onTaskComplete: z.boolean().optional().default(true).describe("Show notification when a task completes"),
+          onInputNeeded: z
+            .boolean()
+            .optional()
+            .default(true)
+            .describe("Show notification when input is needed (same as task complete)"),
+          onError: z.boolean().optional().default(true).describe("Show notification on session errors"),
+          sound: z.boolean().optional().default(false).describe("Play sound with notifications"),
+          timeout: z.number().optional().default(5).describe("Notification timeout in seconds"),
+        })
+        .optional()
+        .describe("Cross-platform desktop notification settings"),
       share: z
         .enum(["manual", "auto", "disabled"])
         .optional()
