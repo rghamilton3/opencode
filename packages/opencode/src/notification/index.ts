@@ -3,16 +3,101 @@ import { Log } from "../util/log"
 import { Config } from "../config/config"
 import { Bus } from "../bus"
 import { Session } from "../session"
+import { spawn } from "child_process"
+import { promisify } from "util"
+import fs from "fs"
+
+const readFile = promisify(fs.readFile)
 
 export namespace Notification {
   const log = Log.create({ service: "notification" })
   let initialized = false
+  let isWSL: boolean | undefined = undefined
 
   export type NotificationOptions = {
     title: string
     message: string
     sound?: boolean
     icon?: string
+  }
+
+  /**
+   * Detect if we're running in WSL (Windows Subsystem for Linux)
+   * Checks /proc/version for "microsoft" or "WSL" indicators
+   */
+  async function detectWSL(): Promise<boolean> {
+    if (isWSL !== undefined) {
+      return isWSL
+    }
+
+    // Only check on Linux platforms
+    if (process.platform !== "linux") {
+      isWSL = false
+      return false
+    }
+
+    try {
+      const procVersion = await readFile("/proc/version", "utf8")
+      isWSL = procVersion.toLowerCase().includes("microsoft") || procVersion.toLowerCase().includes("wsl")
+      log.info("WSL detection", { isWSL, procVersion: procVersion.substring(0, 100) })
+      return isWSL
+    } catch (error) {
+      log.debug("WSL detection failed, assuming not WSL", { error })
+      isWSL = false
+      return false
+    }
+  }
+
+  /**
+   * Send notification via Windows PowerShell (for WSL environments)
+   * Uses powershell.exe to trigger native Windows notifications
+   */
+  async function sendWindowsNotification(options: NotificationOptions): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      // Escape single quotes in title and message for PowerShell
+      const title = options.title.replace(/'/g, "''")
+      const message = options.message.replace(/'/g, "''")
+
+      // Use PowerShell to create a Windows notification
+      // We use a simple approach that works on all Windows versions
+      const script = `
+        Add-Type -AssemblyName System.Windows.Forms
+        $notification = New-Object System.Windows.Forms.NotifyIcon
+        $notification.Icon = [System.Drawing.SystemIcons]::Information
+        $notification.BalloonTipIcon = 'Info'
+        $notification.BalloonTipTitle = '${title}'
+        $notification.BalloonTipText = '${message}'
+        $notification.Visible = $True
+        $notification.ShowBalloonTip(5000)
+        Start-Sleep -Seconds 1
+        $notification.Dispose()
+      `
+
+      const powershell = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
+        windowsHide: true,
+        stdio: "pipe",
+      })
+
+      let stderr = ""
+      powershell.stderr?.on("data", (data) => {
+        stderr += data.toString()
+      })
+
+      powershell.on("close", (code) => {
+        if (code === 0) {
+          log.debug("Windows notification sent successfully")
+          resolve()
+        } else {
+          log.error("Failed to send Windows notification", { code, stderr })
+          reject(new Error(`PowerShell exited with code ${code}: ${stderr}`))
+        }
+      })
+
+      powershell.on("error", (error) => {
+        log.error("Failed to spawn PowerShell", { error })
+        reject(error)
+      })
+    })
   }
 
   /**
@@ -50,6 +135,7 @@ export namespace Notification {
 
   /**
    * Send a cross-platform desktop notification
+   * Automatically detects WSL and uses Windows notifications when appropriate
    * @param options - The notification options
    */
   export async function send(options: NotificationOptions): Promise<void> {
@@ -64,15 +150,24 @@ export namespace Notification {
 
       log.info("sending notification", { title: options.title })
 
-      // Send the notification using node-notifier
-      notifier.notify({
-        title: options.title,
-        message: options.message,
-        sound: options.sound ?? config.notifications?.sound ?? false,
-        icon: options.icon,
-        timeout: config.notifications?.timeout ?? 5,
-        wait: false,
-      })
+      // Check if we're running in WSL
+      const inWSL = await detectWSL()
+
+      if (inWSL) {
+        // Use Windows native notifications via PowerShell
+        log.debug("detected WSL, using Windows notifications")
+        await sendWindowsNotification(options)
+      } else {
+        // Use node-notifier for native platform notifications
+        notifier.notify({
+          title: options.title,
+          message: options.message,
+          sound: options.sound ?? config.notifications?.sound ?? false,
+          icon: options.icon,
+          timeout: config.notifications?.timeout ?? 5,
+          wait: false,
+        })
+      }
     } catch (error) {
       log.error("failed to send notification", { error })
     }
